@@ -210,6 +210,25 @@ uint16_t s_current_ma[13] = {};
  * and never written back into s_goal_pos - see set_overlay(). */
 float s_overlay[13] = {};
 
+/* The knee linkage guard, applied in flush() after the overlay (see
+ * guard_knees()). Kconfig's defaults until init() reads the saved ones. The
+ * stats are diagnostics: flush() can run on more than one task, and a count
+ * lost to a race costs nothing. */
+#if CONFIG_APP_JOINT_GUARD_OFF
+constexpr jg_mode_t kJointGuardMode = JG_OFF;
+#elif CONFIG_APP_JOINT_GUARD_REPORT
+constexpr jg_mode_t kJointGuardMode = JG_REPORT;
+#else
+constexpr jg_mode_t kJointGuardMode = JG_CLAMP;
+#endif
+constexpr float kJgFold = static_cast<float>(CONFIG_APP_JOINT_GUARD_FOLD_DEG);
+constexpr float kJgOpen = static_cast<float>(CONFIG_APP_JOINT_GUARD_OPEN_DEG);
+jg_config_t s_jg = { kJointGuardMode,
+                     { kJgFold, kJgFold, kJgFold, kJgFold },
+                     { kJgOpen, kJgOpen, kJgOpen, kJgOpen },
+                     static_cast<float>(CONFIG_APP_JOINT_GUARD_SOFT_DEG) };
+jg_leg_stats_t s_jg_stats[JG_LEGS] = {};
+
 /* The calibration this chassis is built to, in degrees, applied inside the IK.
  *
  * Index 1..12 is FR hip/shoulder/knee, FL, RR, RL - the same order as
@@ -464,6 +483,15 @@ static void nvs_put_i32(const char *key, int32_t v)
         nvs_set_i32(s_nvs, key, v);
         nvs_commit(s_nvs);
     }
+}
+
+static void log_joint_guard()
+{
+    ESP_LOGI(TAG, "Knee linkage guard: %s, FR %.0f..%.0f FL %.0f..%.0f RR %.0f..%.0f RL %.0f..%.0f deg, "
+                  "soft %.0f deg",
+             jg_mode_name(s_jg.mode),
+             s_jg.lo_deg[0], s_jg.hi_deg[0], s_jg.lo_deg[1], s_jg.hi_deg[1],
+             s_jg.lo_deg[2], s_jg.hi_deg[2], s_jg.lo_deg[3], s_jg.hi_deg[3], s_jg.soft_deg);
 }
 
 // ── Neutral-angle calibration (like NEUTRAL_ANGLE_DEGREES in the BSP,
@@ -914,6 +942,19 @@ bool init()
         // One-time import from the reference firmware's namespace, for a
         // robot that was calibrated there before this firmware existed.
         import_legacy_offsets();
+
+        // The knee linkage guard, if it was ever changed; a saved setting
+        // that no longer validates (a tighter build) falls back to Kconfig's.
+        jg_config_t jg = s_jg;
+        if (nvs_get_i32(s_nvs, "jgmode", &v) == ESP_OK && v >= JG_OFF && v <= JG_CLAMP)
+            jg.mode = static_cast<jg_mode_t>(v);
+        size_t sz = sizeof(jg.lo_deg);
+        if (nvs_get_blob(s_nvs, "jgfold", jg.lo_deg, &sz) != ESP_OK) std::memcpy(jg.lo_deg, s_jg.lo_deg, sizeof(jg.lo_deg));
+        sz = sizeof(jg.hi_deg);
+        if (nvs_get_blob(s_nvs, "jgopen", jg.hi_deg, &sz) != ESP_OK) std::memcpy(jg.hi_deg, s_jg.hi_deg, sizeof(jg.hi_deg));
+        jg.soft_deg = nvs_get_float("jgsoft", jg.soft_deg);
+        if (jg_config_valid(&jg)) s_jg = jg;
+        log_joint_guard();
     }
 
     // ── Initialise goal buffers to centre ───────────────────────
@@ -1426,6 +1467,38 @@ void reset_offsets()
     }
 }
 
+// ── Knee linkage guard ───────────────────────────────────────
+
+jg_config_t joint_guard_config()
+{
+    return s_jg;
+}
+
+bool set_joint_guard_config(const jg_config_t &cfg)
+{
+    if (!jg_config_valid(&cfg)) return false;
+    s_jg = cfg;
+    if (s_nvs) {
+        nvs_set_i32(s_nvs, "jgmode", static_cast<int32_t>(cfg.mode));
+        nvs_set_blob(s_nvs, "jgfold", cfg.lo_deg, sizeof(cfg.lo_deg));
+        nvs_set_blob(s_nvs, "jgopen", cfg.hi_deg, sizeof(cfg.hi_deg));
+        nvs_set_blob(s_nvs, "jgsoft", &cfg.soft_deg, sizeof(cfg.soft_deg));
+        nvs_commit(s_nvs);
+    }
+    log_joint_guard();
+    return true;
+}
+
+void joint_guard_stats(jg_leg_stats_t out[JG_LEGS])
+{
+    std::memcpy(out, s_jg_stats, sizeof(s_jg_stats));
+}
+
+void reset_joint_guard_stats()
+{
+    std::memset(s_jg_stats, 0, sizeof(s_jg_stats));
+}
+
 // ── Servo feedback ───────────────────────────────────────────
 
 // Every read below is served from the feedback cache the driver boards refresh
@@ -1842,6 +1915,40 @@ struct FlushBusy {
     ~FlushBusy() { s_flush_busy.fetch_sub(1); }
 };
 
+// The knee linkage guard on an outgoing frame (raw gait frame, servo i + 1 at
+// pos[i]). joint_guard works in degrees from the calibrated stand, so the
+// frame goes there and, for a knee it moved, back. Logs once per move that
+// trips it: at 200 Hz anything more would bury the log.
+static void guard_knees(uint16_t pos[12])
+{
+    if (s_jg.mode == JG_OFF) return;
+    const float tpd = servo_ticks_per_deg();
+    float deg[12], asked[12];
+    for (int i = 0; i < 12; ++i) {
+        deg[i] = (static_cast<float>(pos[i]) - 511.0f) / tpd - s_offset[i + 1];
+        asked[i] = deg[i];
+    }
+    const unsigned past = jg_check_frame(&s_jg, deg, s_jg_stats);
+
+    static GaitCmd logged_cmd = GaitCmd::Init;
+    static bool logged = false;
+    const GaitCmd cmd = s_gait_cmd;
+    if (cmd != logged_cmd) { logged_cmd = cmd; logged = false; }
+    if (past != 0 && !logged) {
+        logged = true;
+        ESP_LOGW(TAG, "joint guard: '%s' takes a knee linkage past its limit "
+                      "(legs 0x%x, FR=1 FL=2 RR=4 RL=8)%s",
+                 gait_to_name(cmd), past,
+                 s_jg.mode == JG_CLAMP ? " -- knee held short of it" : "");
+    }
+    // Every knee the soft stop eased, past a limit or only near one.
+    for (int k = 2; k < 12; k += 3) {
+        if (deg[k] == asked[k]) continue;
+        const int raw = 511 + static_cast<int>(std::lround((deg[k] + s_offset[k + 1]) * tpd));
+        pos[k] = static_cast<uint16_t>(raw < 0 ? 0 : (raw > 1023 ? 1023 : raw));
+    }
+}
+
 void flush()
 {
     if (s_master && !in_gait_task()) { master_blocks("flush"); return; }
@@ -1885,6 +1992,9 @@ void flush()
         pos[i] = static_cast<uint16_t>(raw);
         cur[i] = s_current_ma[i + 1];
     }
+    // Before the power-state code, so the wake and soft-start glides head for
+    // a guarded pose too.
+    guard_knees(pos);
 
     // ── power state: soft start, rest, wake ──────────────────────────────
     rest_load();

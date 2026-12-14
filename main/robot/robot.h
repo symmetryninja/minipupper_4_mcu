@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "robot/board_config.h"
+#include "robot/joint_guard.h"
 
 namespace robot {
 
@@ -523,6 +524,32 @@ void set_offset(int servo_id, float deg);
  * @brief Reset all servo offsets to 0 and persist.
  */
 void reset_offsets();
+
+// ── Knee linkage guard (robot/joint_guard.h) ─────────────────
+//
+// flush() checks every outgoing frame for knee targets that would push a
+// leg's knee linkage over centre. Covers everything that writes through the
+// goal buffer: gaits, moves, body poses, skills' robot_* calls and the Pi
+// link. Servo Studio, the raw servo_* path and the RL runner bypass flush();
+// the RL runner holds its targets to its policy file's own calf range.
+
+/**
+ * @brief The guard's mode and limits (the Kconfig defaults until changed).
+ */
+jg_config_t joint_guard_config();
+
+/**
+ * @brief Change the mode and limits and persist them to NVS.
+ * @return false, changing nothing, when jg_config_valid() refuses cfg.
+ */
+bool set_joint_guard_config(const jg_config_t &cfg);
+
+/**
+ * @brief Frames each leg (FR, FL, RR, RL) has had past a limit since boot
+ *        or the last reset, and the furthest past.
+ */
+void joint_guard_stats(jg_leg_stats_t out[JG_LEGS]);
+void reset_joint_guard_stats();
 
 /**
  * @brief Read the current position of a servo, in the AT32 frame (0..1023).

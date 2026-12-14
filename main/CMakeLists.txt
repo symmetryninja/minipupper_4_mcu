@@ -25,6 +25,7 @@ set(sources
     "robot/stanford_gait.cc"
     "robot/stanford_kinematics.cc"
     "robot/alive.c"
+    "robot/joint_guard.c"
     "robot/imu.cc"
     "robot/mpx_robot_c_api.cc"
     # The Raspberry Pi link on J-PI: mpv2's ROS protocol, plus mp4-link's RL

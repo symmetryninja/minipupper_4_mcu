@@ -1,7 +1,7 @@
 # Host-side unit tests for the parts of the firmware that have nothing to do
-# with the ESP32: the robot ID format and the key derivation. They run on a
-# laptop with no ESP-IDF, no board and no network, which is what lets CI catch
-# an algorithm change before it reaches a robot.
+# with the ESP32: the robot ID format, the key derivation and the knee linkage
+# guard. They run on a laptop with no ESP-IDF, no board and no network, which
+# is what lets CI catch an algorithm change before it reaches a robot.
 #
 #   cmake -S tools/host_tests -B build/host_tests
 #   cmake --build build/host_tests
@@ -84,6 +84,7 @@ add_executable(mpx_host_tests
     ${MPX_TEST_SOURCES}
     ${MPX_IDENTITY_SOURCES}
     ${MPX_REPO_ROOT}/main/voice/voice_brain_text.c
+    ${MPX_REPO_ROOT}/main/robot/joint_guard.c
     "${MPX_VECTORS_HEADER}"
     "${MPX_SEAL_HEADER}"
 )
@@ -94,6 +95,7 @@ target_include_directories(mpx_host_tests PRIVATE
     "${MPX_REPO_ROOT}/components/mpx_identity"
     "${MPX_REPO_ROOT}/components/mpx_identity/include"
     "${MPX_REPO_ROOT}/main/voice"
+    "${MPX_REPO_ROOT}/main/robot"
 )
 
 if(OpenSSL_FOUND)
@@ -106,6 +108,11 @@ endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mpx_host_tests PRIVATE -Wall -Wextra -Wshadow -Wconversion)
+endif()
+
+# libm: joint_guard.c's soft stop uses tanhf. Part of libc on macOS and MSVC.
+if(UNIX AND NOT APPLE)
+    target_link_libraries(mpx_host_tests PRIVATE m)
 endif()
 
 add_test(NAME unit COMMAND mpx_host_tests)

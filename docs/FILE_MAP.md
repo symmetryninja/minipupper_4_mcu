@@ -177,6 +177,7 @@ mpv2-claw's `cap_display` on a small ST7789 + `esp_lvgl_port` service.
 | [stanford_kinematics.{h,cc}](../main/robot/stanford_kinematics.cc) | Leg inverse kinematics. |
 | [imu.{h,cc}](../main/robot/imu.cc) | BMI270 driver on the shared I2C bus; 200 Hz polling with `seq`/`t_us` for the control loop. |
 | [alive.{h,c}](../main/robot/alive.c) | Pure-C IMU reflexes: "picked up → cartoon running" and the push reflex. |
+| [joint_guard.{h,c}](../main/robot/joint_guard.c) | Pure-C knee linkage guard: counts, or holds back, knee targets that would push a leg's four-bar linkage over centre. Applied to every frame `flush()` sends. |
 | [mpe_tables.h](../main/robot/mpe_tables.h) | Overview of the minipupperesp reference motion tables copied in below. |
 | [moves_mpe.inc](../main/robot/moves_mpe.inc) | The reference firmware's moves, included into `robot.cc` so they share the goal buffer and config. |
 | [longjump_table.h](../main/robot/longjump_table.h) | Generated long/far jump tracks. Do not edit by hand. |

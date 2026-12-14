@@ -127,6 +127,47 @@ Two things to know:
   robot calibrated on that build is not thrown away by a reflash. Treat what it
   imports as a starting point, not a calibrated stance.
 
+### The knee linkage limits
+
+The knee servo bends the calf through a four-bar linkage, so the knee's bend
+is the knee servo's angle *minus the hip's*. Push that difference too far and
+the linkage goes over centre: it locks, and the two servos stall against each
+other until the leg is freed by hand. `flush()` checks every outgoing frame
+for this (`robot/joint_guard.h`), as `d`, degrees from the calibrated stand:
+
+    d = knee - hip  (right legs),  hip - knee  (left legs)   [calibration removed]
+
+`d < 0` folds the knee, `d > 0` opens it. In `report` (the default) it counts
+and logs the frames past a limit and changes nothing; in `clamp` it also holds
+the knee at the limit. The defaults, -46 and +93 on every leg, are the shipped
+RL policies' calf range, and several backflips and frame jumps go past them on
+purpose, so measure your linkages before you clamp. They differ: on one SKU1
+each leg's range was about 120 deg wide, but the four sat up to 37 deg apart.
+
+1. Rest the robot (`POST /v1/robot/power {"action":"rest"}`), or run it from
+   USB with no battery: the boards still report positions with the servos
+   unpowered.
+2. Bend one knee by hand, slowly, to the linkage's screw stop, and read
+   `joints_deg` from `GET /v1/robot/telemetry` (calibrated: offset already
+   removed). Work out `d` from that leg's hip and knee.
+3. Do the same at the other end, and on all four legs. Set each leg about
+   5 deg inside its stops: the legs flex, and a jump's landing has pushed a
+   linkage past its stop and over centre when the servo was already driving
+   into it.
+
+```
+GET  /v1/robot/joint-guard          <- mode, per-leg limits, frames past
+POST /v1/robot/joint-guard {"fold_deg":[-41,-76,-61,-71],"open_deg":[70,31,49,35],"mode":"clamp"}
+POST /v1/robot/joint-guard {"reset_stats":true}
+```
+
+`fold_deg` and `open_deg` take one number for every leg or four, FR FL RR RL.
+The limits are in the calibrated frame, so measure after calibrating.
+
+Then play each move once in `report` and read the counts: a move that trips a
+leg says so in the log (`joint guard: 'backflip_k7' takes a knee linkage past
+its limit`).
+
 ## 5. Current limits
 
 The boards do position control with a **current limit**, not a speed, so this is

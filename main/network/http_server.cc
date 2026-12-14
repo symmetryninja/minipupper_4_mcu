@@ -1506,6 +1506,114 @@ static esp_err_t api_robot_power_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* /v1/robot/joint-guard — the knee linkage guard (robot/joint_guard.h).
+ *
+ * GET  -> {"ok":true,"mode":"clamp","soft_deg":8.0,"legs":[
+ *            {"leg":"FR","fold_deg":-46.0,"open_deg":93.0,"frames":0,"worst_deg":0.0}, ... FL, RR, RL]}
+ *         frames: outgoing frames that took this leg's knee past a limit since
+ *         boot or the last reset; worst_deg: the furthest past.
+ * POST {"mode":"off|report|clamp","fold_deg":-46,"open_deg":[72,34,51,38],"soft_deg":8}
+ *         any subset; for the limits a number sets every leg, an array of 4
+ *         sets FR, FL, RR, RL. Saved on the robot. 400, changing nothing, if
+ *         invalid.
+ * POST {"reset_stats":true}   zero the counts (with or without the above) */
+static void send_joint_guard_json(httpd_req_t *req)
+{
+    static const char *const kLegs[JG_LEGS] = { "FR", "FL", "RR", "RL" };
+    const jg_config_t cfg = robot::joint_guard_config();
+    jg_leg_stats_t st[JG_LEGS];
+    robot::joint_guard_stats(st);
+
+    char resp[512];
+    int n = std::snprintf(resp, sizeof(resp), R"({"ok":true,"mode":"%s","soft_deg":%.1f,"legs":[)",
+                          jg_mode_name(cfg.mode), cfg.soft_deg);
+    for (int leg = 0; leg < JG_LEGS; ++leg) {
+        n += std::snprintf(resp + n, sizeof(resp) - n,
+                           R"(%s{"leg":"%s","fold_deg":%.1f,"open_deg":%.1f,"frames":%lu,"worst_deg":%.1f})",
+                           leg ? "," : "", kLegs[leg], cfg.lo_deg[leg], cfg.hi_deg[leg],
+                           static_cast<unsigned long>(st[leg].frames), st[leg].worst_deg);
+    }
+    std::snprintf(resp + n, sizeof(resp) - n, "]}");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+/* `key` as one number (copied to all n) or an array of exactly n numbers.
+ * Returns 1 when read, 0 when the key is absent (out untouched), -1 when it
+ * is there but malformed. */
+static int json_get_floats(const char *body, const char *key, float *out, int n)
+{
+    std::string needle = "\"" + std::string(key) + "\":";
+    const char *p = std::strstr(body, needle.c_str());
+    if (!p) return 0;
+    p += needle.size();
+    while (*p == ' ') ++p;
+    char *end = nullptr;
+    if (*p != '[') {
+        const float v = std::strtof(p, &end);
+        if (end == p) return -1;
+        for (int i = 0; i < n; ++i) out[i] = v;
+        return 1;
+    }
+    float v[8];
+    if (n > 8) return -1;
+    ++p;
+    for (int i = 0; i < n; ++i) {
+        while (*p == ' ') ++p;
+        v[i] = std::strtof(p, &end);
+        if (end == p) return -1;
+        p = end;
+        while (*p == ' ') ++p;
+        if (*p != (i + 1 < n ? ',' : ']')) return -1;
+        ++p;
+    }
+    for (int i = 0; i < n; ++i) out[i] = v[i];
+    return 1;
+}
+
+static esp_err_t api_robot_joint_guard_get(httpd_req_t *req)
+{
+    send_joint_guard_json(req);
+    return ESP_OK;
+}
+
+static esp_err_t api_robot_joint_guard_post(httpd_req_t *req)
+{
+    char buf[192] = {};
+    int len = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "empty body", -1);
+        return ESP_OK;
+    }
+    buf[len] = 0;
+
+    const jg_config_t was = robot::joint_guard_config();
+    jg_config_t cfg = was;
+    const std::string mode = json_get_str(buf, "mode");
+    const int mode_id = mode.empty() ? static_cast<int>(was.mode) : jg_mode_from_name(mode.c_str());
+    if (mode_id >= 0) cfg.mode = static_cast<jg_mode_t>(mode_id);
+    const bool ok = mode_id >= 0 &&
+                    json_get_floats(buf, "fold_deg", cfg.lo_deg, JG_LEGS) >= 0 &&
+                    json_get_floats(buf, "open_deg", cfg.hi_deg, JG_LEGS) >= 0 &&
+                    json_get_floats(buf, "soft_deg", &cfg.soft_deg, 1) >= 0;
+
+    const bool changed = std::memcmp(&cfg, &was, sizeof(cfg)) != 0;
+    if (!ok || (changed && !robot::set_joint_guard_config(cfg))) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_send(req, "expected mode off|report|clamp; fold_deg in [-90, 0) and open_deg "
+                             "in (0, 120], each a number or [FR, FL, RR, RL]; soft_deg in [0, 30] "
+                             "and inside every limit", -1);
+        return ESP_OK;
+    }
+    if (json_get_bool(buf, "reset_stats", false)) robot::reset_joint_guard_stats();
+    ESP_LOGI(TAG, "POST /v1/robot/joint-guard  %s%s", jg_mode_name(cfg.mode),
+             changed ? " (changed)" : "");
+    send_joint_guard_json(req);
+    return ESP_OK;
+}
+
 /* /v1/agent/permissions — Settings' "Allow writes (YOLO)".
  *
  * GET  -> {"ok":true,"allow_writes":false}
@@ -3592,7 +3700,7 @@ bool start_http_server()
     // marketplace and the PWA catch-all). Keep twelve spare slots: each slot
     // is only a pointer, while one short silently drops the last routes.
     // See the note on register_uri() - this number is load-bearing.
-    config.max_uri_handlers = 129;   // +2: GET/POST /v1/policy/store_install (http_policy.cc); +1: POST /v1/agent/permissions/grant; +1: GET /v1/system/health; +1: POST /v1/policy/upload (http_policy.cc); +2: POST /v1/robot/look and /attitude (GET now reads); +1: GET /v1/robot/telemetry
+    config.max_uri_handlers = 131;   // +2: GET/POST /v1/robot/joint-guard; +2: GET/POST /v1/policy/store_install (http_policy.cc); +1: POST /v1/agent/permissions/grant; +1: GET /v1/system/health; +1: POST /v1/policy/upload (http_policy.cc); +2: POST /v1/robot/look and /attitude (GET now reads); +1: GET /v1/robot/telemetry
     // LWIP has CONFIG_LWIP_MAX_SOCKETS=20. HTTPD reserves 3 internal sockets,
     // so 12 sessions leave 5 for outbound cloud/proxy/DNS clients. The PWA can
     // hold two WebSockets while a browser opens about six HTTP connections;
@@ -3705,6 +3813,8 @@ bool start_http_server()
     register_api(s_server, "GET",  "/v1/robot/telemetry",      HTTP_GET,  telemetry::snapshot_handler);
     register_api(s_server, "GET",  "/v1/robot/power",          HTTP_GET,  api_robot_power_get);
     register_api(s_server, "POST", "/v1/robot/power",          HTTP_POST, api_robot_power_post);
+    register_api(s_server, "GET",  "/v1/robot/joint-guard",    HTTP_GET,  api_robot_joint_guard_get);
+    register_api(s_server, "POST", "/v1/robot/joint-guard",    HTTP_POST, api_robot_joint_guard_post);
     register_api(s_server, "GET",  "/v1/agent/permissions",    HTTP_GET,  api_agent_permissions_get);
     register_api(s_server, "POST", "/v1/agent/permissions",    HTTP_POST, api_agent_permissions_post);
     register_api(s_server, "POST", "/v1/agent/permissions/grant", HTTP_POST, api_agent_permissions_grant);

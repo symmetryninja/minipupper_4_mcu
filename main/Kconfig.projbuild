@@ -93,6 +93,64 @@ config APP_SERVO_HOLD_CURRENT_MA
         hold and powers the servos fully off (limp), exactly like the old
         behaviour.
 
+choice APP_JOINT_GUARD_MODE
+    prompt "Knee linkage guard"
+    default APP_JOINT_GUARD_REPORT
+    help
+        Every frame sent to the servos is checked for knee targets that would
+        push a leg's knee linkage over centre, where it locks and the hip and
+        knee servos stall against each other (robot/joint_guard.h). The limit
+        is on the knee-hip difference, because that is what bends the knee.
+
+        The default only. GET/POST /v1/robot/joint-guard reads and changes it
+        at run time, and a change is saved on the robot.
+
+        Report is the default because several shipped backflips and frame
+        jumps fold the knees well past the RL policies' calf range (to -81
+        for backflip_k7): clamp them and they no longer play as tuned.
+
+    config APP_JOINT_GUARD_OFF
+        bool "Off"
+    config APP_JOINT_GUARD_REPORT
+        bool "Report: count frames past a limit, change nothing"
+    config APP_JOINT_GUARD_CLAMP
+        bool "Clamp: count them and hold the knee at the limit"
+endchoice
+
+config APP_JOINT_GUARD_FOLD_DEG
+    int "Knee linkage guard: most folded, degrees from the stand"
+    range -90 -1
+    default -46
+    help
+        How far the knee may fold from the calibrated stand, measured as the
+        knee servo's angle minus the hip servo's (mirrored on the left legs).
+        Every leg starts from this; the linkages differ from leg to leg, so
+        measure each and set them with POST /v1/robot/joint-guard.
+        -46 is the calf range of the shipped SKU1 RL policies, the bound the
+        RL runner already holds every target to; the firmware's own rest
+        crouch (40 mm) is -39, the gaits and Character moves stay inside it
+        (pushup reaches -50) and the backflips and frame jumps go past it.
+
+config APP_JOINT_GUARD_OPEN_DEG
+    int "Knee linkage guard: most open, degrees from the stand"
+    range 1 120
+    default 93
+    help
+        How far the knee may open from the calibrated stand, in the same
+        measure. 93 is the shipped SKU1 RL policies' calf range on the front
+        legs (the rear legs' is 100); a straight leg is about 97.
+
+config APP_JOINT_GUARD_SOFT_DEG
+    int "Knee linkage guard: soft stop, degrees"
+    range 0 30
+    default 8
+    help
+        Clamp only. A knee within this many degrees of a limit eases towards
+        it instead of running into it, so a move that asks for too much keeps
+        its shape and the servo never slams onto the linkage's stop. Asked
+        for the limit itself, the knee goes to about a quarter of this short
+        of it. 0 = a hard stop at the limit.
+
 config APP_SERVO_SPI_KHZ
     int "Servo boards' SPI clock (kHz)"
     range 500 15000
